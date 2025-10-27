@@ -22,11 +22,15 @@ LCD_SPI_SCK         = Pin(14,Pin.OUT)
 LCD_RESET_BTN       = Pin(10,Pin.IN,Pin.PULL_UP)
 
 
-DAC_SDA_Pin = Pin(26)
-DAC_SCL_Pin = Pin(27)
+DAC_SDA_Pin = Pin(8,Pin.OUT)
+DAC_SCL_Pin = Pin(9,Pin.OUT)
 
-SOLENOID_Pin = Pin(8,Pin.OUT)
-PRESSURE_ADC_Pin = Pin(28)
+SOLENOID_Pin = Pin(26,Pin.OUT)
+PRESSURE_ADC_Pin = Pin(27)
+
+audio_0 = Pin(17,Pin.OUT)
+audio_1 = Pin(18,Pin.OUT)
+audio_2 = Pin(19,Pin.OUT)
 
 
 if __name__ == "__main__":

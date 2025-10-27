@@ -1,5 +1,4 @@
-
-import machine
+from asyncio import sleep
 import time
 from pysm import State, StateMachine, Event
 from Button import Button
@@ -7,10 +6,11 @@ import config.pins as pin
 from ST7567 import ST7567 as LcdScreen
 from machine import SPI
 from neopixel import NeoPixel
-from knob import Knob
 from QEnc_Pio_4 import QEnc_Pio_4
 from machine import Timer,ADC
 import DfrobotGP8403 as dacI2c
+from CommandParser import CommandParser
+import sys, select
 
 GREEN   = (255,0,0)
 RED     = (0,255,0)
@@ -26,342 +26,588 @@ DEFAULT_PULSE_FREQ   = 1
 KNOB_GAIN_PRESSURE   = 10
 
 PULSE_FREQ_ADJ_GAIN  = 0.1
+PULSE_FREQ_MIN       = 0.1
 
-outputOn        = State("On")
-outputOff       = State("Off")
+MAX_REGULATOR_VOLTAGE = 10      ## V
+MAX_REGULATOR_PRESSURE = 1000   ## kPa
 
-adjusting       = State("adjusting")
-maintaining     = State("maintaining")
+MAX_ADC_VOLTAGE = 5             ## V
+MIN_ADC_VOLTAGE = 1             ## V
+MAX_ADC_PRESSURE = 1_000       ## kPa
+MIN_ADC_PRESSURE = 0            ## kPa
 
-simplePressure  = State("simple_mode_ref_pressure")
-simpleMax       = State("simple_mode_max_pressure")
 
-pulsePressure   = State("pulse_mode_ref_pressure")
-pulseFreq       = State("pulse_mode_freq")
-pulseMax        = State("pulse_mode_max")
+def signum(x):
+    return 1 if x > 0 else -1 if x < 0 else 0
 
-selectionMode   = StateMachine("Mode:Selection")
-simpleMode      = StateMachine("Mode:simple")
-pulseMode       = StateMachine("Mode:pulse")
+default_airSupplyData = {
+    "ref_pres": DEFAULT_REF_PRESSURE,
+    "pres": 0.0,
+    "freq": DEFAULT_PULSE_FREQ,
+    "max_pres":DEFAULT_MAX_PRESSURE
+}
 
-selectSimple    = State("select_simple_mode")
-selectPulse     = State("select_pulse_mode")
+airSupplyData = default_airSupplyData.copy()
 
-class AirSupply(StateMachine):
-    def __init__(self,name,valvePin):
-        super().__init__(name)
-        self.valvePin = valvePin
-        ## EVENT
-        self.PRESS             = Event("Press")
-        self.PRESS_N_HOLD      = Event("Press and Hold")
-        self.DOUBLE_PRESS      = Event("Double Press")
-        self.ENCODER_CHANGE    = Event("Encoder Change")
-        self.ENCODER_MAINTAIN  = Event("Encoder Maintain")
-        # self.ENCODER_CHANGE_P  = Event("Encoder +")
-        # self.ENCODER_CHANGE_N  = Event("Encoder +")
+class KnobFsm(StateMachine):
+    """KnobFsm capture the state changing and maintaining of knob
 
-        ## MAIN STATE
-        self.add_state(selectionMode,initial=True)
-        self.add_state(simpleMode)
-        self.add_state(pulseMode)
+    Args:
+        StateMachine (_type_): _description_
+    """
 
-        self.add_transition(selectionMode,simpleMode,["Press"],condition=lambda a,b: self._selectedMode==simpleMode)
-        self.add_transition(selectionMode,pulseMode,["Press"],condition=lambda a,b: self._selectedMode==pulseMode)
-        self.add_transition(simpleMode,selectionMode,["Press and Hold"])
-        self.add_transition(pulseMode,selectionMode,["Press and Hold"])
+    MAINTAINING = "MAINTAINING"
+    CHANGING = "CHANGING"
 
-        ## SIMPLE MODE
-        simpleMode.add_state(simplePressure,initial=True)
-        simpleMode.add_state(simpleMax)
-
-        simpleMode.add_transition(simplePressure,simpleMax,["Double Press"])
-        simpleMode.add_transition(simpleMax,simplePressure,["Double Press"])
-
-        ## PULSE MODE
-        pulseMode.add_state(pulsePressure,initial=True)
-        pulseMode.add_state(pulseFreq)
-        pulseMode.add_state(pulseMax)
+    def __init__(self, encoder:QEnc_Pio_4, update_period_ms=100, still_interval_ms=1000):
+        self.encoder = encoder
         
-        pulseMode.add_transition(pulsePressure,pulseFreq,["Double Press"])
-        pulseMode.add_transition(pulseFreq,pulseMax,["Double Press"])
-        pulseMode.add_transition(pulseMax,pulsePressure,["Double Press"])
+        self._incrementValue = 0
+        self._encoderValue = self.encoder.read()
+        self._last_tick_change = time.ticks_ms()
+        self.still_interval_ms = still_interval_ms
 
-        ## VAVLE STATE MACHINE
-        self.valveSM = StateMachine("Valve")
+        super().__init__("knob_fsm")
         
-        self.valveSM.add_state(outputOff,initial=True)
-        self.valveSM.add_state(outputOn)
-
-        self.valveSM.add_transition(outputOff,outputOn,["Press"])
-        self.valveSM.add_transition(outputOn,outputOff,["Press"])
-
-        ## ENCODER STATE MACHINE
-        self.encoderSM = StateMachine("Encoder")
-
-        self.encoderSM.add_state(maintaining,initial=True)
-        self.encoderSM.add_state(adjusting)
-
-        self.encoderSM.add_transition(maintaining,adjusting,["Encoder Change", "Double Press"],action=self._extend_adjusting_timeout)
-        self.encoderSM.add_transition(adjusting,None,["Encoder Change", "Double Press"],action=self._extend_adjusting_timeout)
-        self.encoderSM.add_transition(adjusting,maintaining,["Encoder Maintain"])
-
-        self._timer = Timer()
-        self._pulse_timer = Timer()
-        self._selectedMode = simpleMode
-        self._encoderValue = 0
-        self.feedback_pressure = 0.0 ## FLOAT
-
-
-        self.alpha = 0.1
-        self.ref_pressure = DEFAULT_REF_PRESSURE
-        self.max_pressure = DEFAULT_MAX_PRESSURE
-        self.pulse_freq   = DEFAULT_PULSE_FREQ
         
-        selectionMode.handlers = {'enter':self._reset}
-        simpleMode.handlers = {'enter':self._on_enter}
-        pulseMode.handlers = {'enter':self._on_enter}
-
-        outputOn.handlers = {'enter':self._valve_on_handler}
-        outputOff.handlers = {'enter':self._valve_off_handler}
-
-        self.valveSM.initialize()
-        self.encoderSM.initialize()
-
-    def _reset(self,*args):
-        self.ref_pressure = DEFAULT_REF_PRESSURE
-        self.max_pressure = DEFAULT_MAX_PRESSURE
-        self.pulse_freq   = DEFAULT_PULSE_FREQ
+        state_names = [self.MAINTAINING, self.CHANGING]
+        self._states = {name: State(name) for name in state_names}
         
-        self._pulse_timer.deinit()
-        self.valvePin.off()
+        event_names = ["timeTrig", "doublePressed"]
+        self._events = {name: Event(name) for name in event_names}
+
+        [self.add_state(state) for state in self._states.values()]
+        self.set_initial_state(self._states[self.MAINTAINING])
+        self.add_transition(self._states[self.MAINTAINING],
+                            self._states[self.CHANGING],
+                            ["timeTrig"],
+                            condition=self._isEncoderChange)
         
+        self.add_transition(self._states[self.MAINTAINING],
+                            self._states[self.CHANGING],
+                            ["doublePressed"])
+        
+        self.add_transition(self._states[self.CHANGING],
+                            self._states[self.MAINTAINING],
+                            ["timeTrig"],
+                            condition=self._isStill)
+        
+        self._states[self.CHANGING].handlers = {'enter':self.extendChangeTimeOut}
+        self.timer = Timer()
+        self.timer.init(period=update_period_ms, mode=Timer.PERIODIC, callback=self._timer_trigger)
 
-    def _extend_adjusting_timeout(self,*args):
-        self._timer.init(mode=Timer.ONE_SHOT,period=1000,callback=self.encoderMaintainCallback)
-       
-    def _on_enter(self,state,event):        
-        self.valveSM.initialize()
-        self.encoderSM.initialize()        
-
-    def pressCallback(self):
-        self._eventCallback(self.PRESS)
-
-    def pressAndHoldCallback(self):
-        self._eventCallback(self.PRESS_N_HOLD)
-
-    def doublePressCallback(self):
-        knob._lastTick = time.ticks_ms()
-        self._eventCallback(self.DOUBLE_PRESS)
-
-    def encoderChangeCallback(self,knob:Knob):
-        self._eventCallback(self.ENCODER_CHANGE)
-
-    def encoderMaintainCallback(self,knob:Knob):
-        self._eventCallback(self.ENCODER_MAINTAIN)
-
-    def _eventCallback(self,event):
-        if not self.state == selectionMode:
-            self.encoderSM.dispatch(event)
-            self.valveSM.dispatch(event)
-        print(event)
-        self.dispatch(event)
-
-    def _updateEncoder(self,value):
-        diffValue = value-self._encoderValue
-
-        if diffValue != 0:
-            self._eventCallback(self.ENCODER_CHANGE)
-
-        if self.state == selectionMode:
-            if diffValue > 0:
-                self._selectedMode = pulseMode
-            elif diffValue <0:
-                self._selectedMode = simpleMode
-
-        if self.state.state in [simplePressure,pulsePressure]:
-            _ref_p = self.ref_pressure + diffValue*KNOB_GAIN_PRESSURE
-
-            if _ref_p > self.max_pressure:
-                _ref_p = self.max_pressure
-            elif _ref_p < MIN_TOTAL_PRESSURE:
-                _ref_p = MIN_TOTAL_PRESSURE
-            self.ref_pressure = _ref_p
-
-        elif self.state.state in [simpleMax,pulseMax]:
-            _max_p = self.max_pressure + diffValue
-
-            if _max_p > MAX_TOTAL_PRESSURE:
-                _max_p = MAX_TOTAL_PRESSURE
-            elif _max_p < MIN_TOTAL_PRESSURE:
-                _max_p = MIN_TOTAL_PRESSURE
-                 
-            self.max_pressure = _max_p
-        elif self.state.state == pulseFreq:
-            _pul_f = self.pulse_freq + PULSE_FREQ_ADJ_GAIN*diffValue
-            if _pul_f < PULSE_FREQ_ADJ_GAIN:
-                _pul_f = PULSE_FREQ_ADJ_GAIN
-            self.pulse_freq = round(_pul_f,2)
-
-        self._encoderValue = value
-
-    def get_ref_pressure(self):
-        if self.state == selectionMode:
-            return 0
-
-        return self.ref_pressure
-
-    def debug(self):
-        print(self.state.name,self.valveSM.state.name,self.encoderSM.state.name)
-
-    def _pulse_timer_periodElasped_callback(self,*args):
-        self.valvePin.toggle()
-        if self.valveSM.state == outputOn:
-            self._pulse_timer.init(mode=Timer.ONE_SHOT, freq=self.pulse_freq,callback=self._pulse_timer_periodElasped_callback)
-
-    def _valve_on_handler(self,*args):
-        if self.state == simpleMode:
-            self.valvePin.on()
-
-        if self.state == pulseMode:
-            self._pulse_timer.init(mode=Timer.ONE_SHOT, freq=self.pulse_freq,callback=self._pulse_timer_periodElasped_callback)
-
-    def _valve_off_handler(self,*args):
-        if self.state == simpleMode:
-            self.valvePin.off()
-
-        if self.state == pulseMode:
-            self._pulse_timer.deinit()
-            self.valvePin.off()
-
-
-    def _update_feedback_pressure(self,value):
+    def _timer_trigger(self,*args):
+        self.dispatch(self._events["timeTrig"])
     
-        self.feedback_pressure = (1-self.alpha)*self.feedback_pressure + self.alpha*value
+        
+    def _isEncoderChange(self,*args):
+        newValue = int(self.encoder.read()/4)
+        self._incrementValue += newValue-self._encoderValue
+        if self._encoderValue != newValue:
+            self._encoderValue = newValue
+            return True
+        return False
+    
+    def _isStill(self,*args):
+        if self._isEncoderChange():
+            self.extendChangeTimeOut()
+            return False
+        
+        
+        if time.ticks_ms() - self._last_tick_change > self.still_interval_ms:
+            return True
+        
+    def extendChangeTimeOut(self,*args):
+        # if self.state == self._states[self.CHANGING]:
+        self._last_tick_change = time.ticks_ms()
 
+    
+    def peak(self):
+        return self._incrementValue
+    
+    def read(self):
+        value = self._incrementValue
+        self._incrementValue = 0
+        ##TODO datarace chekcing with _isEncoderChange
+        return value
+    
 
-class AirSupplyScreen():
-    def __init__(self,lcd:LcdScreen,neopixel:NeoPixel,neopixel_channel=0):
-        self.lcd = lcd
-        self.neopixel = neopixel
-        self.neopixel_channel = neopixel_channel
+class SlideMenu:
+    def __init__(self, items, circular=True):
+        """
+        Initialize the menu.
 
-        self.COL_VAR = 5
-        self.COL_UNIT = 105
-        self.SPACE_UNIT = 2
-        self.ROW_WIDTH = 10
+        Args:
+            items (list): A list of menu items (strings).
+            on_select (callable): A callback function to call when an item is selected. 
+                                  The function should accept the selected item's name as an argument.
+        """
+        self.items = items
+        self.current_index = 0
+        self.circular = circular
+
+    def on_rotate(self, direction):
+        """
+        Handle rotary encoder rotation.
+
+        Args:
+            direction (int): The rotation direction, where -1 is down and 1 is up.
+        """
+        if self.circular:
+            self.current_index = (self.current_index + direction) % len(self.items)
+        else:
+            self.current_index = (self.current_index + direction)
+            self.current_index = min(self.current_index,len(self.items)-1)
+            self.current_index = max(self.current_index,0)
         
 
-    def _text_variable(self,row_px,var_name:str,str_value:str,unit_name:str,color=1):
+    def get_current_selection(self):
+        return self.items[self.current_index]
+
+
+class PulseMode(StateMachine):
+    def __init__(self,solenoidPin,trigEventName = "pressed"):
+        self.name = "PulseMode"
+        self.pin = solenoidPin
+        self.trigEventName = trigEventName
+        super().__init__(self.name)
+
+        self._createOnOffFsm()
+        
+
+        self.vars = ["pres","freq","max_pres"]
+        self.values = airSupplyData
+        
+        self.menu = SlideMenu(self.vars)
+
+        self.timer = Timer()
+
+    def _createOnOffFsm(self):
+        state_names = ["ON", "OFF"]
+        self._states = {name: State(name) for name in state_names}
+        
+        [self.add_state(state) for state in self._states.values()]
+        self.set_initial_state(self._states["OFF"])
+
+        self.add_transition(self._states["ON"],
+                            self._states["OFF"],
+                            [self.trigEventName])
+        
+        self.add_transition(self._states["OFF"],
+                            self._states["ON"],
+                            [self.trigEventName])
+
+        self._states["ON"].handlers = {'enter':self.on}
+        self._states["OFF"].handlers = {'enter':self.off}
+
+    def getSelectedVar(self):
+        return self.vars[self.menu.current_index]
+    
+    def adjustValueBy(self,var_name,value):
+        
+        if var_name == "pres":
+            oldValue = self.values["ref_pres"]
+            newValue = oldValue+value
+            newValue = max(newValue,0)
+            newValue = min(newValue,self.values["max_pres"])
+            self.values["ref_pres"] = newValue
+        elif var_name == "max_pres":
+            oldValue = self.values["max_pres"]
+            newValue = oldValue+value
+            newValue = max(newValue,0)
+            self.values[var_name] = newValue
+
+            self.values["ref_pres"] = min(self.values["ref_pres"],newValue) # prevent ref_pres exceed max_pres
+
+        elif var_name == "freq":
+            oldValue = self.values["freq"]
+            newValue = oldValue+value*PULSE_FREQ_ADJ_GAIN
+            # newValue = min(newValue,self.values["freq"])
+            newValue = max(newValue,PULSE_FREQ_MIN)
+            self.values[var_name] = round(newValue,2) # type: ignore
+
+    def timer_cb(self,*args):
+        self.pin.toggle()
+        if self.state == self._states["ON"]:
+            self.timer.init(mode=Timer.ONE_SHOT, freq=self.values["freq"]*2,callback=self.timer_cb)
+
+    def on(self,*args):
+        self.timer.init(mode=Timer.ONE_SHOT, freq=self.values["freq"]*2,callback=self.timer_cb)
+
+    def off(self,*args):
+        self.pin.off()
+        self.timer.deinit()
+
+
+class ScreenManager:
+    xT = 0
+    yT = 4
+
+    xC = 7
+    yC = 20
+
+    yInc = 14
+    
+    xUnit = 103
+    ROW_WIDTH = yInc
+    def __init__(self,lcd:LcdScreen):
+        self.lcd = lcd
+        self.timer = Timer()
+
+        self._blinkOn = 0
+        self._blinkPeriod = 100
+        self.timer.init(mode=Timer.ONE_SHOT,period=self._blinkPeriod,callback=self.timer_cb)
+
+    def timer_cb(self,*args):
+        self._blinkOn = (self._blinkOn+1)%2
+        if self._blinkOn == 0:
+            self.timer.init(mode=Timer.ONE_SHOT,period=400,callback=self.timer_cb)
+        else:
+            self.timer.init(mode=Timer.ONE_SHOT,period=200,callback=self.timer_cb)
+
+    def _writeTopic(self,string):
+        self.lcd.text(string,self.xT,self.yT)
+
+    
+    def _writeVar(self,row_px,var_name:str,str_value:str,unit_name:str,color=1):
         size_value = len(str_value)
         
-        self.lcd.text(var_name,self.COL_VAR,row_px,color)
-        self.lcd.text(str_value,self.COL_UNIT-self.SPACE_UNIT-size_value*8,row_px,color)
-        self.lcd.text(unit_name,self.COL_UNIT,row_px,color)
+        self.lcd.text(var_name,self.xC,row_px,color)
+        self.lcd.text(str_value,self.xUnit-size_value*8-2,row_px,color)
+        self.lcd.text(unit_name,self.xUnit,row_px,color)
 
-    def selectionMode(self,mode):
+    def _writeHighlight(self,idx):
+        self.lcd.rect(0,idx*self.yInc-3+self.yC,128,self.ROW_WIDTH-1,1,True)
+
+    def displaySimpleMode(self,pressure):
         self.lcd.fill(0)
-        self.lcd.text("Mode Selection",0,0)
-        if mode == simpleMode:
-            self.lcd.rect(0,1*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-            self.lcd.text("Simple Mode",self.COL_VAR,1*self.ROW_WIDTH,0)
-            self.lcd.text("Pulse Mode",self.COL_VAR,2*self.ROW_WIDTH,1)
-        elif mode == pulseMode:
-            self.lcd.rect(0,2*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-            self.lcd.text("Simple Mode",self.COL_VAR,1*self.ROW_WIDTH,1)
-            self.lcd.text("Pulse Mode",self.COL_VAR,2*self.ROW_WIDTH,0)
+        
+        self._writeTopic("SIMPLE MODE")
+        self._writeVar(self.yC,"PRES",str(pressure),"kPa")
+
+    def displayPulseMode(self,pressure,freq):
+        self.lcd.fill(0)
+        
+        self._writeTopic("PULSE MODE")
+        
+        self._writeVar(self.yC,"PRES",str(pressure),"kPa")     
+        self._writeVar(self.yC+self.yInc,"FREQ",str(freq),"Hz")     
+
+    def displaySimpleAdjust(self,mode):
+        self.lcd.fill(0)
+        
+        self._writeTopic("SIMPLE MODE")
+        
+        vars = ["PRES","MAX PRES"]
+        values = [mode.values[var] for var in ["ref_pres","max_pres"]]
+        units = ["kPa","kPa"]
+        
+        selectIdx = mode.menu.current_index
+        
+        self._writeHighlight(selectIdx)
+        for i in range(len(vars)):
+            color = 0 if selectIdx == i else 1
+            self._writeVar(self.yC+self.yInc*i, vars[i], str(values[i]),units[i],color)
+        self._writeVar(self.yC+self.yInc*selectIdx,"",str(values[selectIdx]),"",self._blinkOn)
+
+    def displayPulseAdjust(self,mode):
+        self.lcd.fill(0)
+        
+        self._writeTopic("PULSE MODE")
+        
+        vars = ["PRES","FREQ","MAX PRES"]
+        values = [mode.values[var] for var in ["ref_pres","freq","max_pres"]]
+        units = ["kPa","Hz","kPa"]
+        
+        selectIdx = mode.menu.current_index
+        
+        self._writeHighlight(selectIdx)
+        for i in range(len(vars)):
+            color = 0 if selectIdx == i else 1
+            self._writeVar(self.yC+self.yInc*i, vars[i], str(values[i]),units[i],color)
+
+        
+
+    def displaySelectionMenu(self,selectionMode):
+        self.lcd.fill(0)
+        self._writeTopic("MODE SELECTION")
+        menuItems = ["SIMPLE","PULSE"]
+        
+        selectIdx = selectionMode.menu.current_index
+        self._writeHighlight(selectIdx)
+        for i,var in enumerate(menuItems):
+            color = 0 if selectIdx == i else 1
+            self.lcd.text(var,self.xC,self.yC+i*self.yInc,color)
+
+
+class SelectionMode(StateMachine):
+    def __init__(self):
+        self.name = "SelectionMode"
+        super().__init__(self.name)
+        self.menu = SlideMenu(["SimpleMode","PulseMode"],False)
+
+class SimpleMode(StateMachine):
+    def __init__(self,solenoidPin,trigEventName = "pressed"):
+        self.name = "SimpleMode"
+        self.pin = solenoidPin
+        self.trigEventName = trigEventName
+        super().__init__(self.name)
+        self._createOnOffFsm()
+
+        
+        self.vars = ["pres","max_pres"]
+        self.values = airSupplyData
+        self.menu = SlideMenu(self.vars)
+
+    def _createOnOffFsm(self):
+        state_names = ["ON", "OFF"]
+        self._states = {name: State(name) for name in state_names}
+        
+        [self.add_state(state) for state in self._states.values()]
+        self.set_initial_state(self._states["OFF"])
+
+        self.add_transition(self._states["ON"],
+                            self._states["OFF"],
+                            [self.trigEventName])
+        
+        self.add_transition(self._states["OFF"],
+                            self._states["ON"],
+                            [self.trigEventName])
+
+        self._states["ON"].handlers = {'enter':self.on}
+        self._states["OFF"].handlers = {'enter':self.off}
+        
+
+
+    def getSelectedVar(self):
+        return self.vars[self.menu.current_index]
+    
+    def adjustValueBy(self,var_name,value):
+        
+        if var_name == "pres":
+            oldValue = self.values["ref_pres"]
+            newValue = oldValue+value
+            newValue = max(newValue,0)
+            newValue = min(newValue,self.values["max_pres"])
+            self.values["ref_pres"] = newValue
+        else:
+            oldValue = self.values["max_pres"]
+            newValue = oldValue+value
+            newValue = max(newValue,0)
+            self.values[var_name] = newValue
+
+            self.values["ref_pres"] = min(self.values["ref_pres"],newValue) # prevent ref_pres exceed max_pres
+
+    def on(self,*args):
+        self.pin.on()
+
+    def off(self,*args):
+        self.pin.off()
+
+    
+
+
+simpleMode = SimpleMode(pin.SOLENOID_Pin,"pressed")
+pulseMode = PulseMode(pin.SOLENOID_Pin,"pressed")
+selectionMode = SelectionMode()
+
+
+
+class AirSupply(StateMachine):
+    def __init__(self):
+        self.name = "AirSupply"
+        self.values = airSupplyData
+        super().__init__(self.name)
+
+
+
+        selectionMode.menu.get_current_selection()
+        self.add_state(selectionMode,True)
+        self.add_state(simpleMode)
+        self.add_state(pulseMode)
+        self.add_transition(simpleMode,selectionMode,["pressAndHold"])
+        self.add_transition(pulseMode,selectionMode,["pressAndHold"])
+        self.add_transition(selectionMode,pulseMode,["pressed"],
+                        condition=lambda*args:"PulseMode"==selectionMode.menu.get_current_selection())
+        self.add_transition(selectionMode,simpleMode,["pressed"],
+                        condition=lambda*args:"SimpleMode"==selectionMode.menu.get_current_selection())
+        
+        selectionMode.handlers = {'enter':self._enter_selection_mode_cb}
+        
+        self.initialize()
+    
+    def _enter_selection_mode_cb(self,*args):
+        
+        for key in default_airSupplyData:
+            self.values[key] = default_airSupplyData[key]
+
+    def _cmd_SET(self,**kwargs):
+        if len(kwargs)==0:
+            raise ValueError(f"Invalid key '{}'. Allowed keys are: {list(self.values.keys())}")
+        
+        for key in kwargs.keys():
+            if key not in self.values.keys():
+                raise ValueError(f"Invalid key '{key}'. Allowed keys are: {list(self.values.keys())}")
             
+        for key,value in kwargs.items():
+            if key == "ref_pres":
+                self.values[key] = int(value)
+            if key == "max_pres":
+                self.values[key] = int(value)
+            if key == "freq":
+                self.values[key] = round(float(value),1)
 
-        self._writeScreen()
+    def _cmd_SIMPLE_MODE(self,**kwargs):
+        self.dispatch(Event("pressAndHold"))
+        selectionMode.menu.current_index = 0
+        self.dispatch(Event("pressed"))
+        self._enter_states(Event("cmd_input"),self.state,simpleMode)
 
-    def simpleMode(self,sm:AirSupply):
-        self.lcd.fill(0)
-        self.lcd.text("Simple Mode",0,0)
-        
-        if sm.encoderSM.state == maintaining:
-            self._text_variable(1*self.ROW_WIDTH,"Pressure",str(round(sm.feedback_pressure)),"kPa")
-        if sm.encoderSM.state == adjusting:
-
-            if sm.state.state == simplePressure:
-                self.lcd.rect(0,1*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-                self._text_variable(1*self.ROW_WIDTH,"REF Pres",str(sm.ref_pressure),"kPa",0)
-                self._text_variable(2*self.ROW_WIDTH,"MAX Pres",str(sm.max_pressure),"kPa")
-            if sm.state.state == simpleMax:
-                self.lcd.rect(0,2*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-                self._text_variable(1*self.ROW_WIDTH,"REF Pres",str(sm.ref_pressure),"kPa")
-                self._text_variable(2*self.ROW_WIDTH,"MAX Pres",str(sm.max_pressure),"kPa",0)
-
-        if sm.valveSM.state == outputOn:
-            self._writeScreen(GREEN)
-        else:
-            self._writeScreen(WHITE)
-
-
-    def pulseMode(self,sm:AirSupply):
-        self.lcd.fill(0)
-        self.lcd.text("Pulse Mode",0,0)
-        
-        if sm.encoderSM.state == maintaining:
-            self._text_variable(1*self.ROW_WIDTH,"Pressure",str(round(sm.feedback_pressure)),"kPa")
-            self._text_variable(2*self.ROW_WIDTH,"Pul Freq",str(sm.pulse_freq),"Hz")
-        if sm.encoderSM.state == adjusting:
-
-            if sm.state.state == pulsePressure:
-                self.lcd.rect(0,1*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-                self._text_variable(1*self.ROW_WIDTH,"REF Pres",str(sm.ref_pressure),"kPa",0)
-                self._text_variable(2*self.ROW_WIDTH,"Pul Freq",str(sm.pulse_freq),"Hz")
-                self._text_variable(3*self.ROW_WIDTH,"MAX Pres",str(sm.max_pressure),"kPa")
-            if sm.state.state == pulseFreq:
-                self.lcd.rect(0,2*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-                self._text_variable(1*self.ROW_WIDTH,"REF Pres",str(sm.ref_pressure),"kPa")
-                self._text_variable(2*self.ROW_WIDTH,"Pul Freq",str(sm.pulse_freq),"Hz",0)
-                self._text_variable(3*self.ROW_WIDTH,"MAX Pres",str(sm.max_pressure),"kPa")
-            if sm.state.state == pulseMax:
-                self.lcd.rect(0,3*self.ROW_WIDTH-1,128,self.ROW_WIDTH-1,1,True)
-                self._text_variable(1*self.ROW_WIDTH,"REF Pres",str(sm.ref_pressure),"kPa")
-                self._text_variable(2*self.ROW_WIDTH,"Pul Freq",str(sm.pulse_freq),"Hz")
-                self._text_variable(3*self.ROW_WIDTH,"MAX Pres",str(sm.max_pressure),"kPa",0)
-
-        if sm.valveSM.state == outputOn:
-            self._writeScreen(GREEN)
-        else:
-            self._writeScreen(WHITE)
+    def _cmd_PULSE_MODE(self,**kwargs):
+        self.dispatch(Event("pressAndHold"))
+        selectionMode.menu.current_index = 1
+        self.dispatch(Event("pressed"))
         
 
-    def _writeScreen(self,color=None):
-        if color is None:
-            self.neopixel[self.neopixel_channel] = (255,255,255) # type: ignore
-        else:
-            self.neopixel[self.neopixel_channel] = color # type: ignore
-        self.neopixel.write()
-        self.lcd.show()
+    def _cmd_OPEN(self,**kwargs):
+        if self.state == selectionMode:
+            return
+        self.state._enter_states(Event("cmd_input"),self.state,self.state._states["ON"])
 
-    def show(self,sm:AirSupply):
-        if sm.state == selectionMode:
-            self.selectionMode(sm._selectedMode)
+    def _cmd_CLOSE(self,**kwargs):
+        if self.state == selectionMode:
+            return
+        self.state._enter_states(Event("cmd_input"),self.state,self.state._states["OFF"])
 
-        if sm.state == simpleMode:
-            self.simpleMode(sm)
-
-        if sm.state == pulseMode:
-            self.pulseMode(sm)
-
-
-def updatePressureToDAC(dac:dacI2c.DfrobotGP8403,value):
-    gain = 10_000/900*3
-    offset = 0
-    milli_volt_command = int(gain*value+offset)
+    def _cmd_GET_PRESSURE(self,**kwargs):
+        print(f"PRESSURE:",self.values["pres"])
     
-    dac.set_dac_out_voltage(milli_volt_command, 0)
+    def _cmd_VERSION(self,**kwargs):
+        version = "V1.0"
+        print(f"AirSupply VERSION:{version}")
 
-def readPressureFromADC(adc:ADC):
-    gain = 1/65536*3.3
-    offset = -1
-    gain2 = 1_000/4
-    val = (adc.read_u16())*gain+offset
-    pressure = gain2*val
+
+def get_pressure(adc_v):
+    value = (adc_v-MIN_ADC_VOLTAGE)/(MAX_ADC_VOLTAGE-MIN_ADC_VOLTAGE)*(MAX_ADC_PRESSURE-MIN_ADC_PRESSURE)
+    return value
+
+
+def set_pressure(dac:dacI2c.DfrobotGP8403,presRef):
     
-    return pressure
+    mV_value = presRef/MAX_REGULATOR_PRESSURE*MAX_REGULATOR_VOLTAGE*1000
+    dac.set_dac_out_voltage(mV_value,0)
+        
 
+        
+class LowPassFilter:
+    def __init__(self, alpha, initial_value=0.0):
+        """
+        Low-pass filter using an exponential moving average (EMA).
+
+        :param alpha: Smoothing factor (0 < alpha < 1). Smaller values = smoother.
+        :param initial_value: Initial filter output.
+        """
+        self.alpha = alpha
+        self.filtered_value = initial_value
+
+    def update(self, input_value):
+        """
+        Updates the filtered value based on the new input.
+
+        :param input_value: The new input reading.
+        :return: Filtered output.
+        """
+        self.filtered_value = self.alpha * input_value + (1 - self.alpha) * self.filtered_value
+        return self.filtered_value
+
+    def read(self):
+        return self.filtered_value
+
+class HysteresisFilter:
+    def __init__(self, band, initial_value=0):
+        """
+        Hysteresis controller with a band around a center point.
+
+        :param center: The midpoint of the hysteresis band.
+        :param band: The total width of the hysteresis band.
+        :param initial_state: The initial state (default False).
+        """
+        self.value = initial_value
+        self.half_band = band / 2  # Half-band on each side
+
+
+    def update(self, input_value):
+        """
+        Updates the state based on the input value.
+
+        :param input_value: The current input reading.
+        :return: Updated state.
+        """
+        if input_value > self.value + self.half_band:
+            self.value = input_value    
+    
+        elif input_value < self.value - self.half_band:
+            self.value = input_value    
+            
+        return self.value
+
+    def read(self):
+        return self.value
+        
+
+
+
+
+
+
+machine = AirSupply()
+def double_press_callback(*args):
+    if machine.state == simpleMode:
+        simpleMode.menu.on_rotate(1)
+    elif machine.state == pulseMode:
+        pulseMode.menu.on_rotate(1)
+    knob.dispatch(Event("doublePressed"))
+    knob.extendChangeTimeOut()
+
+class TermReader:
+    def __init__(self, byte_stream, buffer_bytes=100):
+        self.stream, self.poller = byte_stream, select.poll()
+        self.rb, self.rb_n, self.rb_len = bytearray(buffer_bytes), 0, buffer_bytes
+        self.poller.register(self.stream, select.POLLIN)
+
+    def rb_decode(self, a, b, max_char_len=6):
+        'Returns decoded ring-buffer contents from a to b, and a-offset for next call'
+        buff = self.rb[a:b] if a < b else self.rb[a:] + self.rb[:b]
+        for n in range(max_char_len):
+            try: result = buff[:-n or len(buff)].decode()
+            except UnicodeError: pass
+            else: return result, (self.rb_len + (b - n)) % self.rb_len
+        else:
+            if len(buff) > max_char_len: raise UnicodeError('Non-UTF-8 stream data')
+        return '', a
+
+    def read(self):
+        n0, text = self.rb_n, list()
+        poll_err = select.POLLHUP | select.POLLERR
+        while ev := self.poller.poll(0):
+            if ev[0][1] & poll_err or not (byte := self.stream.read(1)): break
+            self.rb[self.rb_n] = byte[0]
+            self.rb_n = (self.rb_n + 1) % self.rb_len
+            if self.rb_n == n0:
+                chunk, n0 = self.rb_decode(n0, self.rb_n)
+                text.append(chunk)
+        if self.rb_n != n0:
+            chunk, self.rb_n = self.rb_decode(n0, self.rb_n)
+            text.append(chunk)
+        return ''.join(text).strip()
+
+LCD_STATE = False
+
+def lcd_display_cb(*args):
+    global LCD_STATE
+    LCD_STATE = True
+
+        
 
 if __name__ == "__main__":
 
@@ -371,29 +617,105 @@ if __name__ == "__main__":
     lcd = LcdScreen(spi,a0=pin.LCD_RS,cs=pin.LCD_EN,rst=pin.LCD_D4,elecvolt=0x2F,regratio=0x03,invX=False,invY=True,invdisp=False)
     np = NeoPixel(pin.LCD_D5,3)
 
-    knob = Knob(QEnc_Pio_4((pin.ENC_A,pin.ENC_B)),isReversed=True,stop_changing_interval_ms=1000)
+    encoder = QEnc_Pio_4((pin.ENC_A,pin.ENC_B))
     button = Button(pin.ENC_BTN)
 
-    airSupply = AirSupply("Airsupply",valvePin=pin.SOLENOID_Pin)
-    asScreen = AirSupplyScreen(lcd,np)
-    # Add all states, marking 'mode_selection' as the initial state
+    lcd_trigget_timer = Timer(-1)
+    lcd_trigget_timer.init(mode=Timer.PERIODIC,freq=10,callback=lcd_display_cb)
+
     dac = dacI2c.DfrobotGP8403(0x58, pin.DAC_SCL_Pin, pin.DAC_SDA_Pin,400_000)
-    dac.set_dac_out_range(dacI2c.OUTPUT_RANGE_10V) # 5V=5000mV, 10V=10000mV
+    dac.set_dac_out_range(dacI2c.OUTPUT_RANGE_5V) # 5V=5000mV, 10V=10000mV
     dac.set_dac_out_voltage(0, 0) # mV
 
     pressureAdc = ADC(pin.PRESSURE_ADC_Pin)
+    
+    pressure_read_lowpass = LowPassFilter(0.1)
+    pressure_read_hyst = HysteresisFilter(4)
+    
+    knob = KnobFsm(encoder)
+    knob.initialize()
 
+    screen = ScreenManager(lcd)
 
-    button.pressed_callback=airSupply.pressCallback
-    button.double_pressed_callback=airSupply.doublePressCallback
-    button.pressed_and_hold_callback=airSupply.pressAndHoldCallback
-    knob.is_changing=airSupply.encoderChangeCallback
+    button.pressed_and_hold_enter_callback = lambda *args: machine.dispatch(Event("pressAndHold"))
+    button.pressed_callback = lambda *args: machine.dispatch(Event("pressed"))
+    button.double_pressed_callback = double_press_callback
 
-    airSupply.initialize()    
+    cmdParser = CommandParser()
+    cmdParser.register_command("SET",           machine._cmd_SET,           "Set the variable with given key")
+    cmdParser.register_command("SIMPLE_MODE",   machine._cmd_SIMPLE_MODE,   "Set airsupply to simple mode")
+    cmdParser.register_command("PULSE_MODE",    machine._cmd_PULSE_MODE,    "Set airsupply to pulse mode")
+    cmdParser.register_command("OPEN",          machine._cmd_OPEN,          "Open valve")
+    cmdParser.register_command("CLOSE",         machine._cmd_CLOSE,         "Close valve")
+    cmdParser.register_command("GET_PRESSURE",  machine._cmd_GET_PRESSURE,  "Get current pressure")
+    cmdParser.register_command("VERSION",       machine._cmd_VERSION)
+    term_reader = TermReader(sys.stdin.buffer)
     while True:
-        airSupply._updateEncoder(round(knob.value()/4))
-        airSupply._update_feedback_pressure(readPressureFromADC(pressureAdc))
-        updatePressureToDAC(dac,airSupply.get_ref_pressure())
-        asScreen.show(airSupply)
 
-        time.sleep(0.2)
+        value = -1*knob.read()
+        
+        terminal_input = term_reader.read()
+        if len(terminal_input)>0:
+            cmdParser.parse(terminal_input)
+
+        
+        read_pres = round(get_pressure(pressureAdc.read_u16()/65535*3.3))
+        pressure_read_lowpass.update(read_pres)
+        machine.values["pres"] = pressure_read_hyst.update(round(pressure_read_lowpass.read()))
+        
+        
+        
+        if knob.state == knob._states[knob.CHANGING]:
+            if machine.state == simpleMode:
+                var_name = simpleMode.getSelectedVar()
+                simpleMode.adjustValueBy(var_name,value)
+            
+            if machine.state == pulseMode:
+                var_name = pulseMode.getSelectedVar()
+                pulseMode.adjustValueBy(var_name,value)
+
+            if machine.state == selectionMode:
+                selectionMode.menu.on_rotate(signum(value))
+
+        
+        if machine.state == simpleMode:
+            if simpleMode.state == simpleMode._states["ON"]:
+                np[0] = GREEN
+            else:
+                np[0] = WHITE
+        elif machine.state == pulseMode:
+            if pulseMode.state == pulseMode._states["ON"]:
+                np[0] = GREEN
+            else:
+                np[0] = WHITE
+        elif machine.state == selectionMode:
+            np[0] = WHITE
+        np.write()
+
+        if machine.state == selectionMode:
+            set_pressure(dac,0.0)
+        else:
+            set_pressure(dac,machine.values["ref_pres"])    
+
+        
+        if knob.state == knob._states[knob.MAINTAINING]:
+            if machine.state == simpleMode:
+                screen.displaySimpleMode(simpleMode.values["pres"])
+            elif machine.state == pulseMode:
+                screen.displayPulseMode(pulseMode.values["pres"],pulseMode.values["freq"])
+        else:
+            if machine.state == simpleMode:
+                screen.displaySimpleAdjust(simpleMode)
+            elif machine.state == pulseMode:
+                screen.displayPulseAdjust(pulseMode)
+        
+        if machine.state == selectionMode:
+            screen.displaySelectionMenu(selectionMode)
+            
+        
+        if LCD_STATE:
+            lcd.show()
+            LCD_STATE = False
+        
+        
+        

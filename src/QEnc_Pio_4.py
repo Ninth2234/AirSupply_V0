@@ -103,9 +103,9 @@ class QEnc_Pio_4:
 if __name__ == "__main__":
     from machine import Pin
     from time import sleep
-    pinA = Pin(8, Pin.IN)
-    pinB = Pin(9, Pin.IN)
-    encoder = QEnc_Pio_4((pinA, pinB), sm_id = 7, freq = machine.freq())
+    from config import pins
+
+    encoder = QEnc_Pio_4((pins.ENC_A, pins.ENC_B), sm_id = 7, freq = 100_000_000)
     while True:
         print(encoder.read())
         sleep(0.1)
