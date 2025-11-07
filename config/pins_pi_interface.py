@@ -28,9 +28,12 @@ DAC_SCL_Pin = Pin(5,Pin.OUT)
 SOLENOID_Pin = Pin(26,Pin.OUT)
 PRESSURE_ADC_Pin = Pin(27)
 
-audio_0 = Pin(17,Pin.OUT)
+audio_0 = Pin(3,Pin.OUT)
 audio_1 = Pin(18,Pin.OUT)
 audio_2 = Pin(19,Pin.OUT)
+
+UART_TX_Pin = Pin(16)
+UART_RX_Pin = Pin(17)
 
 
 if __name__ == "__main__":

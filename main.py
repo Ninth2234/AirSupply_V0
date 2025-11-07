@@ -496,7 +496,29 @@ class AirSupply(StateMachine):
         self.dispatch(Event("pressAndHold"))
         selectionMode.menu.current_index = 1
         self.dispatch(Event("pressed"))
+
+    def _cmd_pref(self,**kwargs):
+        args = kwargs.get("args","")
         
+        if len(args)==0:
+            # read mode
+            send_response(f"pref = {airSupplyData['ref_pres']}")
+            
+        else:
+            # set mode
+            value = int(args[0].lower())
+            airSupplyData['ref_pres'] = value
+
+    def _cmd_pmax(self,**kwargs):
+        args = kwargs.get("args","")
+        
+        if len(args)==0:
+            # read mode
+            send_response(f"pmax = {airSupplyData['max_pres']}")
+        else:
+            # set mode
+            value = int(args[0].lower())
+            airSupplyData['max_pres'] = value
 
     def _cmd_OPEN(self,**kwargs):
         if self.state == selectionMode:
@@ -508,11 +530,47 @@ class AirSupply(StateMachine):
             return
         self.state._enter_states(Event("cmd_input"),self.state,self.state._states["OFF"])
 
+    def _cmd_home(self,**kwargs):
+
+        airSupplyData["ref_pres"] = DEFAULT_REF_PRESSURE
+        airSupplyData["freq"] = DEFAULT_PULSE_FREQ 
+        airSupplyData["max_pres"] = DEFAULT_MAX_PRESSURE
+        airSupplyData["pres"] = 0.0
+
+        self.dispatch(Event("pressAndHold"))
+        return
+
+    def _cmd_freq(self,**kwargs):
+        args = kwargs.get("args","")
+        
+        if len(args)==0:
+            # read mode
+            send_response(f'freq = {self.values["freq"]}')
+        else:
+            # set mode
+            value = float(args[0].lower())
+            self.values['freq'] = round(value,1)
+
+    def _cmd_output(self, **kwargs):
+
+        args = kwargs.get("args","")
+
+        if len(args)==0:
+            raise ValueError("Valve command requires an argument: 'on' or 'off'")
+
+        action = args[0].lower()
+        if action == "on":
+            self._cmd_OPEN()
+        elif action == "off":
+            self._cmd_CLOSE()
+        else:
+            raise ValueError(f"Invalid action '{action}'. Allowed actions are: 'on', 'off'")
+        
     def _cmd_GET_PRESSURE(self,**kwargs):
         send_response(f'pres = {self.values["pres"]}')
     
     def _cmd_VERSION(self,**kwargs):
-        version = "Air Supply V1.0"
+        version = "Air Supply V1.1"
         send_response(f"vers:{version}")
         
 
@@ -649,9 +707,15 @@ if __name__ == "__main__":
     cmdParser.register_command("mode",          machine._mode,         "Set or read system mode")
     cmdParser.register_command("pres",          machine._cmd_GET_PRESSURE,  "Read current feedback pressure in kPa")
     cmdParser.register_command("vers",          machine._cmd_VERSION,       "Report firmware version")
-
+    cmdParser.register_command("pref",          machine._cmd_pref,          "Set or read reference pressure in kPa")    
+    cmdParser.register_command("pmax",          machine._cmd_pmax,          "Set or read maximum pressure in kPa")
+    cmdParser.register_command("valve",         machine._cmd_output,        "Set output state on/off" )
+    cmdParser.register_command("freq",          machine._cmd_freq,          "Set or read pulse frequency in Hz")
+    cmdParser.register_command("home",          machine._cmd_home,          "Go to mode selection and reset all parameters to default")
     cmdParser.send_response = send_response
     cmdParser.on_parse_success = lambda *args: send_response("ok")
+
+    cmdParser.invalid_cmd = lambda cmd: send_response(f"Error: unrecoginzed command '{cmd.upper()}'")
 
     uart = UART(0, baudrate=115200, tx=pin.UART_TX_Pin,rx=pin.UART_RX_Pin)
 

@@ -31,9 +31,11 @@ class CommandParser:
         #     kwargs[key] = value
 
         # self._execution(cmd, kwargs) ## old version api
-        self._execution(cmd, {"args":args})  ## new version api"})
-
-        self.on_parse_success(input_command)
+        if self._execution(cmd, {"args":args}):  ## new version api"}):
+            self.on_parse_success(input_command)   
+            
+        else:
+            return
 
     def on_parse_success(self,input_command):
         """
@@ -47,9 +49,11 @@ class CommandParser:
     def _execution(self, cmd_name, args):
         try:
             func = self.commands[cmd_name]["func"]
-            return func(**args)
+            func(**args)
+            return True
         except ValueError as e:
             self.send_response(f"Error: {e}")
+            return False
             # desc=self.commands[cmd_name]["desc"]
             # self.send_response(f"{cmd_name}: {desc}")
 
