@@ -4,7 +4,7 @@ from machine import ADC
 from time import sleep
 
 
-dac = DfrobotGP8403.DfrobotGP8403(0x58,pins.DAC_SCL_Pin,pins.DAC_SDA_Pin,1_000_000)
+dac = DfrobotGP8403.DfrobotGP8403(0x58,9,8,1_000_000)
 
 # dac.set_dac_out_voltage(5000,0)
 

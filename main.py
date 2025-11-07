@@ -7,7 +7,7 @@ from ST7567 import ST7567 as LcdScreen
 from machine import SPI
 from neopixel import NeoPixel
 from QEnc_Pio_4 import QEnc_Pio_4
-from machine import Timer,ADC
+from machine import Timer,ADC,UART
 import DfrobotGP8403 as dacI2c
 from CommandParser import CommandParser
 import sys, select
@@ -36,6 +36,9 @@ MIN_ADC_VOLTAGE = 1             ## V
 MAX_ADC_PRESSURE = 1_000       ## kPa
 MIN_ADC_PRESSURE = 0            ## kPa
 
+
+def send_response(msg:str):
+    uart.write(msg+"\n")
 
 def signum(x):
     return 1 if x > 0 else -1 if x < 0 else 0
@@ -167,7 +170,7 @@ class SlideMenu:
 
 class PulseMode(StateMachine):
     def __init__(self,solenoidPin,trigEventName = "pressed"):
-        self.name = "PulseMode"
+        self.name = "pulse"
         self.pin = solenoidPin
         self.trigEventName = trigEventName
         super().__init__(self.name)
@@ -342,13 +345,13 @@ class ScreenManager:
 
 class SelectionMode(StateMachine):
     def __init__(self):
-        self.name = "SelectionMode"
+        self.name = "menu"
         super().__init__(self.name)
         self.menu = SlideMenu(["SimpleMode","PulseMode"],False)
 
 class SimpleMode(StateMachine):
     def __init__(self,solenoidPin,trigEventName = "pressed"):
-        self.name = "SimpleMode"
+        self.name = "simple"
         self.pin = solenoidPin
         self.trigEventName = trigEventName
         super().__init__(self.name)
@@ -457,17 +460,65 @@ class AirSupply(StateMachine):
             if key == "freq":
                 self.values[key] = round(float(value),1)
 
+    def _mode(self,**kwargs):
+        args = kwargs.get("args","")
+        
+        if len(args)==0:
+            # read mode
+            current_mode = self.state.name
+            send_response(f"mode = {current_mode}")
+            return current_mode
+        else:
+            # set mode
+            mode = args[0].lower()
+            if mode == "simple":
+                self.dispatch(Event("pressAndHold"))
+                selectionMode.menu.current_index = 0
+                self.dispatch(Event("pressed"))
+                self._enter_states(Event("cmd_input"),self.state,simpleMode)
+                
+            elif mode == "pulse":
+                self.dispatch(Event("pressAndHold"))
+                selectionMode.menu.current_index = 1
+                self.dispatch(Event("pressed"))
+                self._enter_states(Event("cmd_input"),self.state,pulseMode)
+                
+            else:
+                raise ValueError(f"Invalid mode '{mode}'. Allowed modes are: 'simple', 'pulse'")
+
     def _cmd_SIMPLE_MODE(self,**kwargs):
         self.dispatch(Event("pressAndHold"))
         selectionMode.menu.current_index = 0
         self.dispatch(Event("pressed"))
         self._enter_states(Event("cmd_input"),self.state,simpleMode)
-
+    
     def _cmd_PULSE_MODE(self,**kwargs):
         self.dispatch(Event("pressAndHold"))
         selectionMode.menu.current_index = 1
         self.dispatch(Event("pressed"))
+
+    def _cmd_pref(self,**kwargs):
+        args = kwargs.get("args","")
         
+        if len(args)==0:
+            # read mode
+            send_response(f"pref = {airSupplyData['ref_pres']}")
+            
+        else:
+            # set mode
+            value = int(args[0].lower())
+            airSupplyData['ref_pres'] = value
+
+    def _cmd_pmax(self,**kwargs):
+        args = kwargs.get("args","")
+        
+        if len(args)==0:
+            # read mode
+            send_response(f"pmax = {airSupplyData['max_pres']}")
+        else:
+            # set mode
+            value = int(args[0].lower())
+            airSupplyData['max_pres'] = value
 
     def _cmd_OPEN(self,**kwargs):
         if self.state == selectionMode:
@@ -479,12 +530,49 @@ class AirSupply(StateMachine):
             return
         self.state._enter_states(Event("cmd_input"),self.state,self.state._states["OFF"])
 
+    def _cmd_home(self,**kwargs):
+
+        airSupplyData["ref_pres"] = DEFAULT_REF_PRESSURE
+        airSupplyData["freq"] = DEFAULT_PULSE_FREQ 
+        airSupplyData["max_pres"] = DEFAULT_MAX_PRESSURE
+        airSupplyData["pres"] = 0.0
+
+        self.dispatch(Event("pressAndHold"))
+        return
+
+    def _cmd_freq(self,**kwargs):
+        args = kwargs.get("args","")
+        
+        if len(args)==0:
+            # read mode
+            send_response(f'freq = {self.values["freq"]}')
+        else:
+            # set mode
+            value = float(args[0].lower())
+            self.values['freq'] = round(value,1)
+
+    def _cmd_output(self, **kwargs):
+
+        args = kwargs.get("args","")
+
+        if len(args)==0:
+            raise ValueError("Valve command requires an argument: 'on' or 'off'")
+
+        action = args[0].lower()
+        if action == "on":
+            self._cmd_OPEN()
+        elif action == "off":
+            self._cmd_CLOSE()
+        else:
+            raise ValueError(f"Invalid action '{action}'. Allowed actions are: 'on', 'off'")
+        
     def _cmd_GET_PRESSURE(self,**kwargs):
-        print(f"PRESSURE:",self.values["pres"])
+        send_response(f'pres = {self.values["pres"]}')
     
     def _cmd_VERSION(self,**kwargs):
-        version = "V1.0"
-        print(f"AirSupply VERSION:{version}")
+        version = "Air Supply V1.1"
+        send_response(f"vers:{version}")
+        
 
 
 def get_pressure(adc_v):
@@ -569,37 +657,6 @@ def double_press_callback(*args):
     knob.dispatch(Event("doublePressed"))
     knob.extendChangeTimeOut()
 
-class TermReader:
-    def __init__(self, byte_stream, buffer_bytes=100):
-        self.stream, self.poller = byte_stream, select.poll()
-        self.rb, self.rb_n, self.rb_len = bytearray(buffer_bytes), 0, buffer_bytes
-        self.poller.register(self.stream, select.POLLIN)
-
-    def rb_decode(self, a, b, max_char_len=6):
-        'Returns decoded ring-buffer contents from a to b, and a-offset for next call'
-        buff = self.rb[a:b] if a < b else self.rb[a:] + self.rb[:b]
-        for n in range(max_char_len):
-            try: result = buff[:-n or len(buff)].decode()
-            except UnicodeError: pass
-            else: return result, (self.rb_len + (b - n)) % self.rb_len
-        else:
-            if len(buff) > max_char_len: raise UnicodeError('Non-UTF-8 stream data')
-        return '', a
-
-    def read(self):
-        n0, text = self.rb_n, list()
-        poll_err = select.POLLHUP | select.POLLERR
-        while ev := self.poller.poll(0):
-            if ev[0][1] & poll_err or not (byte := self.stream.read(1)): break
-            self.rb[self.rb_n] = byte[0]
-            self.rb_n = (self.rb_n + 1) % self.rb_len
-            if self.rb_n == n0:
-                chunk, n0 = self.rb_decode(n0, self.rb_n)
-                text.append(chunk)
-        if self.rb_n != n0:
-            chunk, self.rb_n = self.rb_decode(n0, self.rb_n)
-            text.append(chunk)
-        return ''.join(text).strip()
 
 LCD_STATE = False
 
@@ -642,21 +699,38 @@ if __name__ == "__main__":
     button.double_pressed_callback = double_press_callback
 
     cmdParser = CommandParser()
-    cmdParser.register_command("SET",           machine._cmd_SET,           "Set the variable with given key")
-    cmdParser.register_command("SIMPLE_MODE",   machine._cmd_SIMPLE_MODE,   "Set airsupply to simple mode")
-    cmdParser.register_command("PULSE_MODE",    machine._cmd_PULSE_MODE,    "Set airsupply to pulse mode")
-    cmdParser.register_command("OPEN",          machine._cmd_OPEN,          "Open valve")
-    cmdParser.register_command("CLOSE",         machine._cmd_CLOSE,         "Close valve")
-    cmdParser.register_command("GET_PRESSURE",  machine._cmd_GET_PRESSURE,  "Get current pressure")
-    cmdParser.register_command("VERSION",       machine._cmd_VERSION)
-    term_reader = TermReader(sys.stdin.buffer)
+    # cmdParser.register_command("SET",           machine._cmd_SET,           "Set the variable with given key")
+    # cmdParser.register_command("SIMPLE_MODE",   machine._cmd_SIMPLE_MODE,   "Set airsupply to simple mode")
+    # cmdParser.register_command("PULSE_MODE",    machine._cmd_PULSE_MODE,    "Set airsupply to pulse mode")
+    # cmdParser.register_command("OPEN",          machine._cmd_OPEN,          "Open valve")
+    # cmdParser.register_command("CLOSE",         machine._cmd_CLOSE,         "Close valve")
+    cmdParser.register_command("mode",          machine._mode,         "Set or read system mode")
+    cmdParser.register_command("pres",          machine._cmd_GET_PRESSURE,  "Read current feedback pressure in kPa")
+    cmdParser.register_command("vers",          machine._cmd_VERSION,       "Report firmware version")
+    cmdParser.register_command("pref",          machine._cmd_pref,          "Set or read reference pressure in kPa")    
+    cmdParser.register_command("pmax",          machine._cmd_pmax,          "Set or read maximum pressure in kPa")
+    cmdParser.register_command("valve",         machine._cmd_output,        "Set output state on/off" )
+    cmdParser.register_command("freq",          machine._cmd_freq,          "Set or read pulse frequency in Hz")
+    cmdParser.register_command("home",          machine._cmd_home,          "Go to mode selection and reset all parameters to default")
+    cmdParser.send_response = send_response
+    cmdParser.on_parse_success = lambda *args: send_response("ok")
+
+    cmdParser.invalid_cmd = lambda cmd: send_response(f"Error: unrecoginzed command '{cmd.upper()}'")
+
+    uart = UART(0, baudrate=115200, tx=pin.UART_TX_Pin,rx=pin.UART_RX_Pin)
+
     while True:
 
         value = -1*knob.read()
         
-        terminal_input = term_reader.read()
-        if len(terminal_input)>0:
-            cmdParser.parse(terminal_input)
+        if uart.any()>0:
+            terminal_input = uart.readline()
+            if terminal_input:
+                cmd = terminal_input.decode().strip()
+                print(">>>",cmd)
+                if len(cmd)>0:
+                    cmdParser.parse(cmd)
+                
 
         
         read_pres = round(get_pressure(pressureAdc.read_u16()/65535*3.3))
