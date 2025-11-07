@@ -5,26 +5,33 @@ class CommandParser:
     def register_command(self, command:str, func, desc=""):
         command = command.lower()
         self.commands[command] = {"func":func,"desc":desc}
+
+    def send_response(self,msg:str):
+        print(msg)
     
     def parse(self, input_command):
-        cmd_line = input_command.lower().split()
-        cmd = cmd_line[0]
-        args = cmd_line[1:]
+        cmd_line = input_command.lower().split("=")
+        cmd = cmd_line[0].strip()
+        args = [s.strip() for s in cmd_line[1:]]
+
 
         if cmd not in self.commands.keys():
             self.invalid_cmd(cmd)
             return False
 
-        ## check args
-        kwargs = dict()
-        for arg in args:
-            if '=' not in arg:
-                self._invalid_arg(arg)
-                return False
-            key,value = arg.split("=")
-            kwargs[key] = value
 
-        self._execution(cmd, kwargs)
+        ## NOTE old version api
+        ## check args
+        # kwargs = dict()
+        # for arg in args:
+        #     if '=' not in arg:
+        #         self._invalid_arg(arg)
+        #         return False
+        #     key,value = arg.split("=")
+        #     kwargs[key] = value
+
+        # self._execution(cmd, kwargs) ## old version api
+        self._execution(cmd, {"args":args})  ## new version api"})
 
         self.on_parse_success(input_command)
 
@@ -35,33 +42,33 @@ class CommandParser:
         Args:
             input_command (str): The original input command string provided by the user.
         """
-        print("OK")
+        self.send_response("OK")
 
     def _execution(self, cmd_name, args):
         try:
             func = self.commands[cmd_name]["func"]
             return func(**args)
         except ValueError as e:
-            print(f"Error: {e}")
+            self.send_response(f"Error: {e}")
             # desc=self.commands[cmd_name]["desc"]
-            # print(f"{cmd_name}: {desc}")
+            # self.send_response(f"{cmd_name}: {desc}")
 
     def invalid_cmd(self,cmd):
-        print(f"Error: Command '{cmd.upper()}' not recognized")
-        print("Use 'HELP' to get a list of all available commands.")
+        self.send_response(f"Error: Command '{cmd.upper()}' not recognized")
+        self.send_response("Use 'HELP' to get a list of all available commands.")
 
     def _invalid_arg(self,arg):
-        print(f"Error: Invalid argument format '{arg}'. Expected 'key=value'.")
+        self.send_response(f"Error: Invalid argument format '{arg}'. Expected 'key=value'.")
 
 
     def help(self,**kwargs):
 
         """Displays a list of all available commands and their descriptions."""
-        print()
-        print("List of all available commands")
+        self.send_response("\n")
+        self.send_response("List of all available commands")
         for cmd, details in sorted(self.commands.items()):  # Iterate through commands
-            print(f"{cmd.upper():<20} {details['desc']}")
-        print()
+            self.send_response(f"{cmd.upper():<20} {details['desc']}")
+        self.send_response("\n")
         
 
 
