@@ -17,9 +17,9 @@ RED     = (0,255,0)
 WHITE   = (255,255,255)
 BLUE    = (0,0,255)
 
-DEFAULT_REF_PRESSURE = 0
+DEFAULT_REF_PRESSURE = 5
 DEFAULT_MAX_PRESSURE = 200
-MIN_TOTAL_PRESSURE   = 0
+MIN_TOTAL_PRESSURE   = 5 ## kPa, set minimum pressure to avoid uncontrollable pressure for SMC ITV2030
 MAX_TOTAL_PRESSURE   = 1000
 DEFAULT_PULSE_FREQ   = 1
 
@@ -29,11 +29,11 @@ PULSE_FREQ_ADJ_GAIN  = 0.1
 PULSE_FREQ_MIN       = 0.1
 
 MAX_REGULATOR_VOLTAGE = 10      ## V
-MAX_REGULATOR_PRESSURE = 1000   ## kPa
+MAX_REGULATOR_PRESSURE = 900   ## kPa
 
 MAX_ADC_VOLTAGE = 5             ## V
 MIN_ADC_VOLTAGE = 1             ## V
-MAX_ADC_PRESSURE = 1_000       ## kPa
+MAX_ADC_PRESSURE = 900       ## kPa
 MIN_ADC_PRESSURE = 0            ## kPa
 
 
@@ -47,7 +47,8 @@ default_airSupplyData = {
     "ref_pres": DEFAULT_REF_PRESSURE,
     "pres": 0.0,
     "freq": DEFAULT_PULSE_FREQ,
-    "max_pres":DEFAULT_MAX_PRESSURE
+    "max_pres":DEFAULT_MAX_PRESSURE,
+    "offset_pres":0.0
 }
 
 airSupplyData = default_airSupplyData.copy()
@@ -211,13 +212,13 @@ class PulseMode(StateMachine):
         if var_name == "pres":
             oldValue = self.values["ref_pres"]
             newValue = oldValue+value
-            newValue = max(newValue,0)
+            newValue = max(newValue,MIN_TOTAL_PRESSURE)
             newValue = min(newValue,self.values["max_pres"])
             self.values["ref_pres"] = newValue
         elif var_name == "max_pres":
             oldValue = self.values["max_pres"]
             newValue = oldValue+value
-            newValue = max(newValue,0)
+            newValue = max(newValue,MIN_TOTAL_PRESSURE)
             self.values[var_name] = newValue
 
             self.values["ref_pres"] = min(self.values["ref_pres"],newValue) # prevent ref_pres exceed max_pres
@@ -390,7 +391,7 @@ class SimpleMode(StateMachine):
         if var_name == "pres":
             oldValue = self.values["ref_pres"]
             newValue = oldValue+value
-            newValue = max(newValue,0)
+            newValue = max(newValue,MIN_TOTAL_PRESSURE)
             newValue = min(newValue,self.values["max_pres"])
             self.values["ref_pres"] = newValue
         else:
@@ -507,7 +508,7 @@ class AirSupply(StateMachine):
         else:
             # set mode
             value = int(args[0].lower())
-            airSupplyData['ref_pres'] = value
+            airSupplyData['ref_pres'] = max(value,MIN_TOTAL_PRESSURE)
 
     def _cmd_pmax(self,**kwargs):
         args = kwargs.get("args","")
@@ -538,6 +539,12 @@ class AirSupply(StateMachine):
         airSupplyData["pres"] = 0.0
 
         self.dispatch(Event("pressAndHold"))
+        return
+    
+    def _cmd_offs(self,**kwargs):
+
+        current_pressure = pressure_read_hyst.update(round(pressure_read_lowpass.read()))
+        self.values["offset_pres"] = -1*current_pressure
         return
 
     def _cmd_freq(self,**kwargs):
@@ -583,6 +590,8 @@ def get_pressure(adc_v):
 def set_pressure(dac:dacI2c.DfrobotGP8403,presRef):
     
     mV_value = presRef/MAX_REGULATOR_PRESSURE*MAX_REGULATOR_VOLTAGE*1000
+
+    mV_value = mV_value%5000 ##safety limit to 5V output if 5.1 V is set, the output will be 0.1 V
     dac.set_dac_out_voltage(mV_value,0)
         
 
@@ -709,9 +718,10 @@ if __name__ == "__main__":
     cmdParser.register_command("vers",          machine._cmd_VERSION,       "Report firmware version")
     cmdParser.register_command("pref",          machine._cmd_pref,          "Set or read reference pressure in kPa")    
     cmdParser.register_command("pmax",          machine._cmd_pmax,          "Set or read maximum pressure in kPa")
-    cmdParser.register_command("valve",         machine._cmd_output,        "Set output state on/off" )
+    cmdParser.register_command("valv",         machine._cmd_output,        "Set output state on/off" )
     cmdParser.register_command("freq",          machine._cmd_freq,          "Set or read pulse frequency in Hz")
     cmdParser.register_command("home",          machine._cmd_home,          "Go to mode selection and reset all parameters to default")
+    cmdParser.register_command("offs",          machine._cmd_offs,          "Set current feedback pressure to zero reference")
     cmdParser.send_response = send_response
     cmdParser.on_parse_success = lambda *args: send_response("ok")
 
@@ -735,7 +745,9 @@ if __name__ == "__main__":
         
         read_pres = round(get_pressure(pressureAdc.read_u16()/65535*3.3))
         pressure_read_lowpass.update(read_pres)
-        machine.values["pres"] = pressure_read_hyst.update(round(pressure_read_lowpass.read()))
+
+        ## read pressure from the feedback sensor
+        machine.values["pres"] = pressure_read_hyst.update(round(pressure_read_lowpass.read())) + machine.values["offset_pres"]
         
         
         
