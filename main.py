@@ -718,7 +718,7 @@ if __name__ == "__main__":
     cmdParser.register_command("vers",          machine._cmd_VERSION,       "Report firmware version")
     cmdParser.register_command("pref",          machine._cmd_pref,          "Set or read reference pressure in kPa")    
     cmdParser.register_command("pmax",          machine._cmd_pmax,          "Set or read maximum pressure in kPa")
-    cmdParser.register_command("valv",         machine._cmd_output,        "Set output state on/off" )
+    cmdParser.register_command("oupt",         machine._cmd_output,        "Set output state on/off" )
     cmdParser.register_command("freq",          machine._cmd_freq,          "Set or read pulse frequency in Hz")
     cmdParser.register_command("home",          machine._cmd_home,          "Go to mode selection and reset all parameters to default")
     cmdParser.register_command("offs",          machine._cmd_offs,          "Set current feedback pressure to zero reference")
